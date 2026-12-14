@@ -13,7 +13,7 @@ import ctypes
 import ctypes.util
 import mmap
 import os
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 
@@ -162,6 +162,10 @@ BUFFER_BASE = 4096 + 4096
 #: ``ShmConf::ceiling_msg_size`` in the State record, which starts at offset 0.
 #: Written once at creation, so a plain read is enough.
 CEILING_OFFSET = 0x18
+
+#: ShmConf's State seq: uint32 count of blocks the writer has STARTED, bumped
+#: before a block is filled so a lock-free reader can tell it was lapped.
+SEQ_OFFSET = 0x0C
 
 #: ShmConf's MESSAGE_SIZE_* / BLOCK_NUM_* ladder, ascending.
 BUCKETS: Tuple[Tuple[int, int], ...] = (
@@ -631,6 +635,12 @@ class SegmentWriter:
             return -1
         block_id = self._seq % self._block_num
         self._seq += 1
+        # shortcut: no memory fence from Python, so a weakly ordered CPU (ARM) may
+        # show the pixels before this counter; fine while readers finish well
+        # inside one ring lap, move the write to C if a reader ever runs that late.
+        self._map[SEQ_OFFSET : SEQ_OFFSET + 4] = (self._seq & 0xFFFFFFFF).to_bytes(
+            4, "little"
+        )
         offset = BUFFER_BASE + block_id * self._stride
         self._map[offset : offset + len(data)] = data
         return block_id
@@ -819,3 +829,54 @@ class ImageReader:
     def close(self) -> None:
         """Unmap the segment."""
         self._reader.close()
+
+
+#: encoding -> (dtype, channels) for :class:`ImageDecoder`
+ENCODING_DTYPE = {
+    "rgb8": (np.uint8, 3),
+    "bgr8": (np.uint8, 3),
+    "mono8": (np.uint8, 1),
+    "16UC1": (np.uint16, 1),
+    "mono16": (np.uint16, 1),
+    "32FC1": (np.float32, 1),
+}
+
+
+class ImageDecoder:
+    """Typed COPIES of announced frames, one :class:`ImageReader` per segment.
+
+    Use this rather than :meth:`ImageReader.frame_from` when the frame outlives the
+    callback: the ring has no locking, and the producer overwrites a block once it
+    laps the ring, so a view would change under the caller.
+    """
+
+    def __init__(self) -> None:
+        self._readers: Dict[str, ImageReader] = {}
+
+    def decode(self, msg: object) -> np.ndarray:
+        """Return a copy of the frame announced by ``msg`` (a ShmImage or alike)."""
+        spec = ENCODING_DTYPE.get(msg.encoding)
+        if spec is None:
+            raise ValueError(f"Unsupported shm image encoding: {msg.encoding}")
+        dtype, channels = spec
+        row_bytes = msg.width * channels * np.dtype(dtype).itemsize
+        step = msg.step or row_bytes
+
+        reader = self._readers.get(msg.segment)
+        if reader is None:
+            reader = self._readers[msg.segment] = ImageReader(msg.segment)
+        # Read raw rows as bytes (1 byte per "pixel", `step` wide) so any dtype/padding works
+        raw = reader.frame(msg.block_id, msg.height, step, 1, msg.segment, step)
+        if raw is None:
+            raise RuntimeError(f"Cannot read shm frame: {reader.last_error}")
+
+        pixels = raw.reshape(msg.height, step)[:, :row_bytes].copy().view(dtype)
+        if channels == 1:
+            return pixels.reshape(msg.height, msg.width)
+        return pixels.reshape(msg.height, msg.width, channels)
+
+    def close(self) -> None:
+        """Unmap every segment."""
+        for reader in self._readers.values():
+            reader.close()
+        self._readers = {}
